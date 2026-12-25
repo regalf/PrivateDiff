@@ -5,6 +5,7 @@ A .pdiff file contains only:
   - relative file paths
   - line numbers/counts
   - SHA-256 hashes of removed segments and of neighbouring anchor lines
+  - canonical SHA-256 hashes (CRLF/spacing-normalized) as a fallback match
   - the added lines (our own code)
 
 It never contains removed or context lines from the base tree, so a patch can
@@ -14,6 +15,7 @@ the base matches what the patch was made against (and relocate hunks when
 line numbers drift), without embedding the original text.
 """
 import argparse
+import base64
 import difflib
 import hashlib
 import os
@@ -38,6 +40,18 @@ def segment_hash(lines):
 
 def anchor_hash(line):
     return sha256_hex(line)
+
+
+def canonical_line(line: bytes) -> bytes:
+    return line.rstrip(b"\r\n").rstrip(b" \t")
+
+
+def canonical_segment_hash(lines):
+    return sha256_hex(b"".join(canonical_line(ln) + b"\n" for ln in lines))
+
+
+def canonical_anchor_hash(line):
+    return sha256_hex(canonical_line(line) + b"\n")
 
 
 def is_binary(data: bytes) -> bool:
@@ -67,7 +81,7 @@ def collect_files(root):
 
 # ---------------------------------------------------------------- diff
 
-def make_diff(base_dir, mod_dir):
+def make_diff(base_dir, mod_dir, prefix_chars=0):
     base_files = collect_files(base_dir)
     mod_files = collect_files(mod_dir)
     out = [HEADER]
@@ -108,10 +122,23 @@ def make_diff(base_dir, mod_dir):
             added = b[j1:j2]
             prev = anchor_hash(a[i1 - 1]) if i1 > 0 else "START"
             nxt = anchor_hash(a[i2]) if i2 < len(a) else "EOF"
-            out.append(
+            cprev = canonical_anchor_hash(a[i1 - 1]) if i1 > 0 else "START"
+            cnxt = canonical_anchor_hash(a[i2]) if i2 < len(a) else "EOF"
+            hunk_line = (
                 f"@hunk at={i1} del={len(removed)} sha256={segment_hash(removed)} "
-                f"prev={prev} next={nxt}"
+                f"prev={prev} next={nxt} csha256={canonical_segment_hash(removed)} "
+                f"cprev={cprev} cnext={cnxt}"
             )
+            if prefix_chars > 0:
+                if removed:
+                    hint_src = removed[0][:prefix_chars]
+                elif i2 < len(a):
+                    hint_src = a[i2][:prefix_chars]
+                else:
+                    hint_src = b""
+                if hint_src:
+                    hunk_line += " hint=" + base64.b64encode(hint_src).decode("ascii")
+            out.append(hunk_line)
             for ln in added:
                 out.append("+" + ln.decode("utf-8", "surrogateescape").rstrip("\n"))
                 if not ln.endswith(b"\n"):
@@ -123,15 +150,19 @@ def make_diff(base_dir, mod_dir):
 # ---------------------------------------------------------------- parse
 
 class Hunk:
-    __slots__ = ("at", "delete", "sha", "prev", "next", "added")
+    __slots__ = ("at", "delete", "sha", "prev", "next", "added", "csha", "cprev", "cnext", "hint")
 
-    def __init__(self, at, delete, sha, prev, nxt, added):
+    def __init__(self, at, delete, sha, prev, nxt, added, csha=None, cprev=None, cnext=None, hint=None):
         self.at = at
         self.delete = delete
         self.sha = sha
         self.prev = prev
         self.next = nxt
         self.added = added
+        self.csha = csha
+        self.cprev = cprev
+        self.cnext = cnext
+        self.hint = hint
 
 
 def parse_patch(text):
@@ -142,7 +173,7 @@ def parse_patch(text):
     i = 1
     n = len(lines)
     while i < n:
-        line = lines[i]
+        line = lines[i].rstrip("\r")
         if line.startswith("@end"):
             break
         if line.startswith("@deletefile "):
@@ -163,7 +194,7 @@ def parse_patch(text):
             while i < n and lines[i].startswith("+"):
                 ln = lines[i][1:]
                 i += 1
-                if i < n and lines[i].startswith("\\ No newline"):
+                if i < n and lines[i].rstrip("\r").startswith("\\ No newline"):
                     added.append(ln.encode("utf-8", "surrogateescape"))
                     i += 1
                 else:
@@ -174,20 +205,23 @@ def parse_patch(text):
             path = line[len("@file "):].strip()
             i += 1
             hunks = []
-            while i < n and lines[i].startswith("@hunk "):
+            while i < n and lines[i].rstrip("\r").startswith("@hunk "):
                 meta = dict(kv.split("=", 1) for kv in lines[i].split()[1:])
                 i += 1
                 added = []
                 while i < n and lines[i].startswith("+"):
                     ln = lines[i][1:]
                     i += 1
-                    if i < n and lines[i].startswith("\\ No newline"):
+                    if i < n and lines[i].rstrip("\r").startswith("\\ No newline"):
                         added.append(ln.encode("utf-8", "surrogateescape"))
                         i += 1
                     else:
                         added.append((ln + "\n").encode("utf-8", "surrogateescape"))
+                hint = base64.b64decode(meta["hint"]) if "hint" in meta else None
                 hunks.append(Hunk(int(meta["at"]), int(meta["del"]), meta["sha256"],
-                                  meta["prev"], meta["next"], added))
+                                  meta["prev"], meta["next"], added,
+                                  meta.get("csha256"), meta.get("cprev"), meta.get("cnext"),
+                                  hint))
             files.append(("file", path, hunks))
             continue
         raise PatchError(f"line {i+1}: unrecognized patch line: {line[:80]!r}")
@@ -196,7 +230,20 @@ def parse_patch(text):
 
 # ---------------------------------------------------------------- apply
 
-def anchor_ok(lines, idx, delete_count, prev, nxt):
+def anchors_match(lines, idx, delete_count, prev, nxt, cprev, cnext, use_canonical):
+    if use_canonical and cprev is not None:
+        if cprev == "START":
+            if idx != 0:
+                return False
+        elif idx == 0 or canonical_anchor_hash(lines[idx - 1]) != cprev:
+            return False
+        after = idx + delete_count
+        if cnext == "EOF":
+            if after != len(lines):
+                return False
+        elif after >= len(lines) or canonical_anchor_hash(lines[after]) != cnext:
+            return False
+        return True
     if prev == "START":
         if idx != 0:
             return False
@@ -211,17 +258,36 @@ def anchor_ok(lines, idx, delete_count, prev, nxt):
     return True
 
 
-def find_candidates(lines, hunk):
+def segment_matches(lines, idx, hunk, use_canonical):
+    if use_canonical:
+        if hunk.csha is None:
+            return False
+        return canonical_segment_hash(lines[idx:idx + hunk.delete]) == hunk.csha
+    return segment_hash(lines[idx:idx + hunk.delete]) == hunk.sha
+
+
+def match_at(lines, idx, hunk, use_canonical):
+    if hunk.hint is not None:
+        target = lines[idx] if idx < len(lines) else b""
+        if target[:len(hunk.hint)] != hunk.hint:
+            return False
+    return (
+        0 <= idx <= len(lines) - hunk.delete
+        and segment_matches(lines, idx, hunk, use_canonical)
+        and anchors_match(lines, idx, hunk.delete, hunk.prev, hunk.next,
+                          hunk.cprev, hunk.cnext, use_canonical)
+    )
+
+
+def find_candidates(lines, hunk, use_canonical):
     cands = []
     if hunk.delete > 0:
-        first = lines[0] if lines else None
         for idx in range(0, len(lines) - hunk.delete + 1):
-            if segment_hash(lines[idx:idx + hunk.delete]) == hunk.sha:
-                if anchor_ok(lines, idx, hunk.delete, hunk.prev, hunk.next):
-                    cands.append(idx)
+            if match_at(lines, idx, hunk, use_canonical):
+                cands.append(idx)
     else:
         for idx in range(0, len(lines) + 1):
-            if anchor_ok(lines, idx, hunk.delete, hunk.prev, hunk.next):
+            if match_at(lines, idx, hunk, use_canonical):
                 cands.append(idx)
     return cands
 
@@ -254,16 +320,22 @@ def apply_patch(patch_text, target_dir, dry_run=False):
             lines = read_lines(full)
             hunks = sorted(payload, key=lambda h: h.at, reverse=True)
             relocated = 0
+            canonical_used = 0
             for h in hunks:
-                exact_ok = (
-                    0 <= h.at <= len(lines) - h.delete
-                    and segment_hash(lines[h.at:h.at + h.delete]) == h.sha
-                    and anchor_ok(lines, h.at, h.delete, h.prev, h.next)
-                )
-                if exact_ok:
+                idx = None
+                used_canonical = False
+                if match_at(lines, h.at, h, False):
                     idx = h.at
+                elif match_at(lines, h.at, h, True):
+                    idx = h.at
+                    used_canonical = True
                 else:
-                    cands = find_candidates(lines, h)
+                    cands = find_candidates(lines, h, False)
+                    if len(cands) != 1:
+                        cands_c = find_candidates(lines, h, True)
+                        if len(cands_c) == 1:
+                            cands = cands_c
+                            used_canonical = True
                     if len(cands) != 1:
                         raise PatchError(
                             f"{path}: hunk at={h.at} del={h.delete} cannot be located "
@@ -271,10 +343,17 @@ def apply_patch(patch_text, target_dir, dry_run=False):
                         )
                     idx = cands[0]
                     relocated += 1
+                if used_canonical:
+                    canonical_used += 1
                 lines[idx:idx + h.delete] = h.added
             results[full] = b"".join(lines)
+            extra = []
+            if relocated:
+                extra.append(f"{relocated} relocated")
+            if canonical_used:
+                extra.append(f"{canonical_used} canonical")
             report.append(f"patch {path}: {len(hunks)} hunk(s)"
-                          + (f", {relocated} relocated" if relocated else ""))
+                          + (f", {', '.join(extra)}" if extra else ""))
     # Phase 2: write.
     if not dry_run:
         for full, data in results.items():
@@ -294,6 +373,9 @@ def main(argv=None):
     d.add_argument("base")
     d.add_argument("modified")
     d.add_argument("-o", "--output", default=None)
+    d.add_argument("--prefix-chars", type=int, default=0,
+                   help="also embed the first N characters of each hunk's first "
+                        "removed/anchor line (base64 hint= field); off by default")
     for name in ("apply", "check"):
         p = sub.add_parser(name, help=f"{name} a .pdiff to a tree")
         p.add_argument("patch")
@@ -301,7 +383,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
-        text = make_diff(args.base, args.modified)
+        text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars)
         if args.output:
             with open(args.output, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 f.write(text)

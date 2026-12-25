@@ -29,6 +29,11 @@ Limiti onesti del formato:
 - un hash di una riga corta e prevedibile è in linea di principio
   attaccabile a dizionario: il formato evita di *riprodurre* il testo,
   non è cifratura
+- `--prefix-chars N` (default 0, disattivo) aggiunge per hunk i primi N
+  caratteri della prima riga rimossa/àncora in `hint` (base64, che è una
+  codifica non una cifratura): non aumenta la forza dell'hash, rende il
+  patch leggibile a colpo d'occhio prima di applicarlo esponendo però
+  quei pochi caratteri per hunk. Per la massima riservatezza: 0
 - i file binari non sono supportati (la patch li marca e l'applicazione
   fallisce in modo esplicito invece di corrompere dati)
 - il patch da solo non concede alcun diritto sul codice base: serve una
@@ -39,7 +44,7 @@ Limiti onesti del formato:
 ```text
 PRIVATEDIFF/1 sha256
 @file path/relativo.cpp
-@hunk at=<indice 0-based> del=<n> sha256=<hash segmento rimosso> prev=<hash riga prima|START> next=<hash riga dopo|EOF>
+@hunk at=<indice 0-based> del=<n> sha256=<hash segmento rimosso> prev=<hash riga prima|START> next=<hash riga dopo|EOF> csha256=<hash canonico> cprev=<...> cnext=<...> [hint=<base64 primi N caratteri>]
 +<riga aggiunta>
 @newfile path/nuovo.h lines=<n>
 +<riga aggiunta>
@@ -56,6 +61,8 @@ Le righe aggiunte senza newline finale sono seguite dalla riga marker
 ```bash
 # crea un patch confrontando due alberi (base -> modificato)
 python privatediff.py diff <base_dir> <modified_dir> -o modifiche.pdiff
+# opzionale: anteprima leggibile dei primi N caratteri della riga toccata per hunk
+python privatediff.py diff <base_dir> <modified_dir> -o modifiche.pdiff --prefix-chars 8
 
 # verifica senza scrivere nulla
 python privatediff.py check modifiche.pdiff <target_dir>

@@ -1,3 +1,4 @@
+import base64
 import os
 import shutil
 import sys
@@ -101,6 +102,33 @@ class PrivateDiffTests(unittest.TestCase):
         self.assertEqual(read_bytes(os.path.join(
             self.target, "newdir", "new.txt")),
             read_bytes(os.path.join(self.mod, "newdir", "new.txt")))
+
+    def test_canonical_fallback_line_endings_and_trailing_space(self):
+        self.make_sample()
+        patch = privatediff.make_diff(self.base, self.mod)
+        target_file = os.path.join(self.target, "code.cpp")
+        data = read_bytes(target_file)
+        data = data.replace(b"\r\n", b"\n")
+        data = data.replace(b"SECRET_BASE_LINE_12345\n",
+                            b"SECRET_BASE_LINE_12345   \n")
+        write(target_file, data)
+        report = privatediff.apply_patch(patch, self.target)
+        self.assertTrue(any("canonical" in r for r in report), report)
+        result = read_bytes(target_file).decode().replace("\r\n", "\n")
+        expected = read_bytes(os.path.join(self.mod, "code.cpp")).decode().replace("\r\n", "\n")
+        self.assertEqual(result, expected)
+
+    def test_prefix_hint_opt_in(self):
+        self.make_sample()
+        patch = privatediff.make_diff(self.base, self.mod, prefix_chars=8)
+        self.assertIn("hint=", patch)
+        self.assertNotIn("SECRET_BASE_LINE_12345", patch)
+        hints = [base64.b64decode(ln.rsplit("hint=", 1)[1])
+                 for ln in patch.splitlines() if " hint=" in ln]
+        self.assertIn(b"SECRET_B", hints)
+        privatediff.apply_patch(patch, self.target)
+        self.assertEqual(read_bytes(os.path.join(self.target, "code.cpp")),
+                         read_bytes(os.path.join(self.mod, "code.cpp")))
 
     def test_check_is_dry_run(self):
         self.make_sample()

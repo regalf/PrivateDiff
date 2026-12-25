@@ -17,6 +17,7 @@ line numbers drift), without embedding the original text.
 import argparse
 import base64
 import difflib
+import fnmatch
 import hashlib
 import os
 import sys
@@ -68,22 +69,42 @@ def read_lines(path):
         return f.read().splitlines(True)
 
 
-def collect_files(root):
+def _is_excluded(rel, excludes):
+    for pat in excludes:
+        p = pat.rstrip("/")
+        if rel == p or rel.startswith(p + "/") or fnmatch.fnmatch(rel, pat):
+            return True
+        if fnmatch.fnmatch(rel.rsplit("/", 1)[-1], pat):
+            return True
+    return False
+
+
+def collect_files(root, excludes=()):
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        kept = []
+        for d in dirnames:
+            if d in SKIP_DIRS:
+                continue
+            rel_dir = os.path.relpath(os.path.join(dirpath, d), root).replace(os.sep, "/")
+            if _is_excluded(rel_dir, excludes):
+                continue
+            kept.append(d)
+        dirnames[:] = kept
         for fn in filenames:
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if _is_excluded(rel, excludes):
+                continue
             out[rel] = full
     return out
 
 
 # ---------------------------------------------------------------- diff
 
-def make_diff(base_dir, mod_dir, prefix_chars=0):
-    base_files = collect_files(base_dir)
-    mod_files = collect_files(mod_dir)
+def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=()):
+    base_files = collect_files(base_dir, excludes)
+    mod_files = collect_files(mod_dir, excludes)
     out = [HEADER]
     all_paths = sorted(set(base_files) | set(mod_files))
     for rel in all_paths:
@@ -376,6 +397,8 @@ def main(argv=None):
     d.add_argument("--prefix-chars", type=int, default=0,
                    help="also embed the first N characters of each hunk's first "
                         "removed/anchor line (base64 hint= field); off by default")
+    d.add_argument("--exclude", action="append", default=[],
+                   help="path pattern to skip in both trees (repeatable)")
     for name in ("apply", "check"):
         p = sub.add_parser(name, help=f"{name} a .pdiff to a tree")
         p.add_argument("patch")
@@ -383,7 +406,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
-        text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars)
+        text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars,
+                         excludes=args.exclude)
         if args.output:
             with open(args.output, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 f.write(text)

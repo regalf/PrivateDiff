@@ -23,9 +23,10 @@ import privatediff
 
 
 def make_patches(base, modified, out_pdiff, prefix_chars=0,
-                 git_repo=None, local_patch=None):
+                 git_repo=None, local_patch=None, excludes=()):
     """Create the shareable .pdiff and, optionally, the local git diff."""
-    text = privatediff.make_diff(base, modified, prefix_chars=prefix_chars)
+    text = privatediff.make_diff(base, modified, prefix_chars=prefix_chars,
+                                 excludes=excludes)
     with open(out_pdiff, "w", encoding="utf-8", errors="surrogateescape",
               newline="\n") as f:
         f.write(text)
@@ -59,12 +60,15 @@ def main(argv=None):
                     help="git repo whose working diff becomes the local patch")
     ap.add_argument("--local-patch", default=None,
                     help="local-only normal diff output path (never publish)")
+    ap.add_argument("--exclude", action="append", default=[],
+                    help="path pattern to skip in both trees (repeatable)")
     args = ap.parse_args(argv)
 
     result = make_patches(
         args.base, args.modified, args.out_pdiff,
         prefix_chars=args.prefix_chars,
-        git_repo=args.git_repo, local_patch=args.local_patch)
+        git_repo=args.git_repo, local_patch=args.local_patch,
+        excludes=args.exclude)
     print(f"pdiff: {result['pdiff']}")
     print(f"pdiff sha256: {result['pdiff_sha256']}")
     if result["local_patch"]:

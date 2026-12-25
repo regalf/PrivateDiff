@@ -130,6 +130,20 @@ class PrivateDiffTests(unittest.TestCase):
         self.assertEqual(read_bytes(os.path.join(self.target, "code.cpp")),
                          read_bytes(os.path.join(self.mod, "code.cpp")))
 
+    def test_exclude_patterns(self):
+        self.make_sample()
+        write(os.path.join(self.base, "compilati", "junk.txt"), "junk base\n")
+        write(os.path.join(self.mod, "compilati", "junk.txt"), "junk changed\n")
+        write(os.path.join(self.mod, "compilati", "extra.txt"), "extra\n")
+        patch = privatediff.make_diff(self.base, self.mod,
+                                      excludes=["compilati"])
+        self.assertNotIn("compilati", patch)
+        self.assertNotIn("junk changed", patch)
+        privatediff.apply_patch(patch, self.target)
+        self.assertEqual(read_bytes(os.path.join(self.target, "code.cpp")),
+                         read_bytes(os.path.join(self.mod, "code.cpp")))
+        self.assertFalse(os.path.exists(os.path.join(self.target, "compilati")))
+
     def test_check_is_dry_run(self):
         self.make_sample()
         patch = privatediff.make_diff(self.base, self.mod)

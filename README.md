@@ -1,93 +1,92 @@
 # PrivateDiff
 
-Tool (Python, solo libreria standard) per creare e applicare patch in un
-formato proprietario pensato per condividere **solo le nostre modifiche**,
-senza includere testo del codice base nel file di patch.
+Tool (Python, standard library only) to create and apply patches in a
+proprietary format designed to share **only our own changes**, without
+including base-code text in the patch file.
 
-## Perché un formato diverso dal diff unificato
+## Why a format different from unified diff
 
-Un `.patch` normale contiene, in chiaro:
+A normal `.patch` contains, in plain text:
 
-- le righe **rimosse** dal base (testo originale, riga per riga)
-- 3 righe di **contesto** attorno a ogni modifica (con `-U0` sparisce il
-  contesto, ma le righe rimosse restano)
+- the lines **removed** from the base (original text, line by line)
+- 3 lines of **context** around each change (with `-U0` the context
+  disappears, but the removed lines remain)
 
-PrivateDiff contiene invece solo:
+PrivateDiff instead contains only:
 
-- percorsi relativi dei file e numeri di riga/quante righe si tolgono
-- **hash SHA-256** del segmento rimosso e delle righe-àncora vicine
-  (riga precedente / successiva) — nessuna riga originale viene scritta
-- le **righe aggiunte**, che sono codice nostro
+- relative file paths and line numbers/how many lines are removed
+- **SHA-256 hashes** of the removed segment and of the neighbouring
+  anchor lines (previous / next line) — no original line is ever written
+- the **added lines**, which are our code
 
-Chi riceve il patch deve già avere l'albero base: gli hash servono a
-verificare che il base corrisponda a quello contro cui la patch è stata
-generata, e a **rilocare** gli hunk se i numeri di riga sono slittati,
-senza bisogno del contesto testuale.
+Whoever receives the patch must already have the base tree: the hashes
+verify that the base matches the one the patch was generated against,
+and **relocate** hunks if line numbers have drifted, without needing
+textual context.
 
-Limiti onesti del formato:
+Honest limitations of the format:
 
-- un hash di una riga corta e prevedibile è in linea di principio
-  attaccabile a dizionario: il formato evita di *riprodurre* il testo,
-  non è cifratura
-- `--prefix-chars N` (default 0, disattivo) aggiunge per hunk i primi N
-  caratteri della prima riga rimossa/àncora in `hint` (base64, che è una
-  codifica non una cifratura): non aumenta la forza dell'hash, rende il
-  patch leggibile a colpo d'occhio prima di applicarlo esponendo però
-  quei pochi caratteri per hunk. Per la massima riservatezza: 0
-- i file binari non sono supportati (la patch li marca e l'applicazione
-  fallisce in modo esplicito invece di corrompere dati)
-- il patch da solo non concede alcun diritto sul codice base: serve una
-  copia legittima dell'albero di partenza
+- a hash of a short, predictable line is in principle dictionary-
+  attackable: the format avoids *reproducing* the text, it is not
+  encryption
+- `--prefix-chars N` (default 0, off) adds, per hunk, the first N
+  characters of the first removed/anchor line in `hint` (base64, which
+  is an encoding not an encryption): it does not increase the hash
+  strength, it makes the patch readable at a glance before applying it
+  while exposing those few characters per hunk. For maximum privacy: 0
+- binary files are not supported (the patch marks them and application
+  fails explicitly instead of corrupting data)
+- the patch alone grants no rights over the base code: you need a
+  legitimate copy of the starting tree
 
-## Formato (`*.pdiff`)
+## Format (`*.pdiff`)
 
 ```text
 PRIVATEDIFF/1 sha256
-@file path/relativo.cpp
-@hunk at=<indice 0-based> del=<n> sha256=<hash segmento rimosso> prev=<hash riga prima|START> next=<hash riga dopo|EOF> csha256=<hash canonico> cprev=<...> cnext=<...> [hint=<base64 primi N caratteri>]
-+<riga aggiunta>
-@newfile path/nuovo.h lines=<n>
-+<riga aggiunta>
-@deletefile path/vecchio.cpp sha256=<hash intero file>
-@binary path old_sha256=<...> new_sha256=<...>   (non applicabile: errore esplicito)
+@file path/relative.cpp
+@hunk at=<0-based index> del=<n> sha256=<removed segment hash> prev=<previous line hash|START> next=<next line hash|EOF> csha256=<canonical hash> cprev=<...> cnext=<...> [hint=<base64 first N chars>]
++<added line>
+@newfile path/new.h lines=<n>
++<added line>
+@deletefile path/old.cpp sha256=<whole-file hash>
+@binary path old_sha256=<...> new_sha256=<...>   (not applicable: explicit error)
 @end
 ```
 
-Le righe aggiunte senza newline finale sono seguite dalla riga marker
-`\ No newline at end of file` (come nei diff unificati).
+Added lines without a trailing newline are followed by the marker line
+`\ No newline at end of file` (as in unified diffs).
 
-## Uso
+## Usage
 
 ```bash
-# crea un patch confrontando due alberi (base -> modificato)
-python privatediff.py diff <base_dir> <modified_dir> -o modifiche.pdiff
-# opzionale: anteprima leggibile dei primi N caratteri della riga toccata per hunk
-python privatediff.py diff <base_dir> <modified_dir> -o modifiche.pdiff --prefix-chars 8
+# create a patch by comparing two trees (base -> modified)
+python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff
+# optional: readable preview of the first N characters of the touched line per hunk
+python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --prefix-chars 8
 
-# verifica senza scrivere nulla
-python privatediff.py check modifiche.pdiff <target_dir>
+# verify without writing anything
+python privatediff.py check changes.pdiff <target_dir>
 
-# applica (atomico sugli scritture: se un hunk non si applica, non scrive nulla)
-python privatediff.py apply modifiche.pdiff <target_dir>
+# apply (atomic on writes: if a hunk fails to apply, nothing is written)
+python privatediff.py apply changes.pdiff <target_dir>
 ```
 
-L'applicazione prova prima la posizione esatta; se l'hash non combacia
-cerca l'unico punto del file dove segmento (o coppia di àncore, per le
-inserzioni pure) combacia. Zero o più di un candidato = errore e nessuna
-scrittura.
+Application first tries the exact position; if the hash does not match
+it searches for the single point in the file where the segment (or the
+anchor pair, for pure insertions) matches. Zero or more than one
+candidate = error and no writes.
 
-## Test
+## Tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-I test usano solo file sintetici: verificano round-trip diff→apply,
-assenza dei sentinella del base dal testo del patch, rilocazione con
-righe inserite prima, rilevamento manomissioni con atomicità, e
-new/delete file.
+The tests use synthetic files only: they verify diff→apply round-trips,
+absence of base sentinels from the patch text, relocation with lines
+inserted before, tamper detection with atomicity, and new/delete files.
 
-## Licenza
+## License
 
-Strumento nostro, MIT (vedi `LICENSE`). I sorgenti su cui le patch
-operano restano soggetti alle loro rispettive licenze.
+Our tool, MIT (see `LICENSE`). The sources the patches operate on remain
+under their respective licenses.

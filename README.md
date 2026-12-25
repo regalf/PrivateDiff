@@ -86,6 +86,27 @@ The tests use synthetic files only: they verify diff→apply round-trips,
 absence of base sentinels from the patch text, relocation with lines
 inserted before, tamper detection with atomicity, and new/delete files.
 
+## Project conventions
+
+- All code comments, this README, and every Markdown document in our
+  projects are written in **English**, to keep the projects
+  internationally readable.
+- At the end of a round of changes, two artifacts are produced:
+  1. a **normal git diff published nowhere** — it stays on the local
+     machine only (`*.patch` is git-ignored in our repos), because it
+     contains removed/context lines of the base code;
+  2. a **`.pdiff`** generated with `tools/make_patches.py` — hashes and
+     our added lines only — which is the artifact that may be uploaded
+     (e.g. as a release asset on this private repository) and shared.
+
+```bash
+python tools/make_patches.py --base <pristine> --modified <worktree> \
+    --out-pdiff changes.pdiff --git-repo <engine-repo> \
+    --local-patch changes_local.patch
+# then verify the shareable artifact against a pristine copy:
+python privatediff.py check changes.pdiff <pristine-copy>
+```
+
 ## License
 
 Our tool, MIT (see `LICENSE`). The sources the patches operate on remain

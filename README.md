@@ -4,6 +4,25 @@ Tool (Python, standard library only) to create and apply patches in a
 proprietary format designed to share **only our own changes**, without
 including base-code text in the patch file.
 
+## Why this tool exists, and its scope
+
+This tool exists for one project: **SourceReforged**
+(https://github.com/regalf/SourceReforged). There, patches against a
+proprietary codebase must be published and applied **without showing any
+snippet of the proprietary base code** — a normal unified diff would leak
+the removed/context lines in plain text, while a `.pdiff` only identifies
+them by hash and carries our own added lines. PrivateDiff is the piece
+that creates and applies those patches.
+
+Scope, honestly stated:
+
+- PrivateDiff is **not intended for use outside the SourceReforged
+  project**. It is not a general-purpose patch tool for other codebases.
+- The script, its command line, and even the `.pdiff` format **will
+  change and evolve** as SourceReforged's needs evolve. Breaking changes
+  between rounds are possible; compatibility is pursued for the
+  SourceReforged patch collection, not promised for external users.
+
 ## Why a format different from unified diff
 
 A normal `.patch` contains, in plain text:
@@ -97,7 +116,7 @@ inserted before, tamper detection with atomicity, and new/delete files.
      contains removed/context lines of the base code;
   2. a **`.pdiff`** generated with `tools/make_patches.py` — hashes and
      our added lines only — which is the artifact that may be uploaded
-     (e.g. as a release asset on this private repository) and shared.
+     (to the public SourceReforged repository) and shared.
 
 ```bash
 python tools/make_patches.py --base <pristine> --modified <worktree> \

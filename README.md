@@ -95,6 +95,36 @@ it searches for the single point in the file where the segment (or the
 anchor pair, for pure insertions) matches. Zero or more than one
 candidate = error and no writes.
 
+## Ignoring files: `.pdiffignore`
+
+When generating a patch (`diff`, or `tools/make_patches.py`), the trees are
+filtered through any `.pdiffignore` files they contain — same idea as
+`.gitignore`: one pattern per line, `#` comments, `!` negation, patterns
+without a slash match by file name at any depth, patterns with a slash are
+anchored to the directory containing the `.pdiffignore`, a trailing `/`
+matches directories only, and `*`/`**` wildcards work as in fnmatch.
+Ignore files may live in subdirectories and apply to their subtree (deeper
+files win). Root-level rules from either tree apply to both sides, so a
+file ignored on only one side never appears as added/deleted. The
+`.pdiffignore` files themselves are never part of a patch, and neither are
+VCS metadata (`.git` — including the `.git` *file* created by
+`git worktree`), `.svn`, or `__pycache__`.
+
+Example `.pdiffignore` (repo root):
+
+```gitignore
+# build output and scratch trees
+compilati/
+**/build2022/
+src_main/lib/public/Release/
+*.log
+!keep.log
+PLAN.md
+```
+
+Explicit `--exclude` patterns still work and are combined with
+`.pdiffignore` rules.
+
 ## Tests
 
 ```bash

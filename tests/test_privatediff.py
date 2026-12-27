@@ -144,6 +144,55 @@ class PrivateDiffTests(unittest.TestCase):
                          read_bytes(os.path.join(self.mod, "code.cpp")))
         self.assertFalse(os.path.exists(os.path.join(self.target, "compilati")))
 
+    def test_pdiffignore_extensions_and_dirs(self):
+        self.make_sample()
+        ignore = "# comment\n*.log\nbuild/\nsecret.txt\n"
+        for d in (self.base, self.mod):
+            write(os.path.join(d, privatediff.PDIFFIGNORE), ignore)
+            write(os.path.join(d, "debug.log"), "log in both\n")
+            write(os.path.join(d, "build", "out.txt"), "build out\n")
+        write(os.path.join(self.mod, "debug.log"), "log changed\n")
+        write(os.path.join(self.mod, "build", "out.txt"), "build changed\n")
+        write(os.path.join(self.mod, "build", "new.txt"), "new build file\n")
+        write(os.path.join(self.mod, "secret.txt"), "only in mod\n")
+        patch = privatediff.make_diff(self.base, self.mod)
+        self.assertNotIn("debug.log", patch)
+        self.assertNotIn("build/out.txt", patch)
+        self.assertNotIn("build/new.txt", patch)
+        self.assertNotIn("secret.txt", patch)
+        self.assertNotIn(privatediff.PDIFFIGNORE, patch)
+        privatediff.apply_patch(patch, self.target)
+        self.assertEqual(read_bytes(os.path.join(self.target, "code.cpp")),
+                         read_bytes(os.path.join(self.mod, "code.cpp")))
+        self.assertFalse(os.path.exists(os.path.join(self.target, "debug.log")))
+
+    def test_pdiffignore_nested_and_negation(self):
+        self.make_sample()
+        for d in (self.base, self.mod):
+            write(os.path.join(d, "sub", privatediff.PDIFFIGNORE),
+                  "*.tmp\n!keep.tmp\n")
+            write(os.path.join(d, "sub", "drop.tmp"), "drop base\n")
+            write(os.path.join(d, "sub", "keep.tmp"), "keep base\n")
+        write(os.path.join(self.mod, "sub", "drop.tmp"), "drop changed\n")
+        write(os.path.join(self.mod, "sub", "keep.tmp"), "keep changed\n")
+        patch = privatediff.make_diff(self.base, self.mod)
+        self.assertNotIn("drop.tmp", patch)
+        self.assertIn("sub/keep.tmp", patch)
+        shutil.copytree(self.base, self.target, dirs_exist_ok=True)
+        privatediff.apply_patch(patch, self.target)
+        self.assertEqual(read_bytes(os.path.join(self.target, "sub", "keep.tmp")),
+                         read_bytes(os.path.join(self.mod, "sub", "keep.tmp")))
+        self.assertEqual(read_bytes(os.path.join(self.target, "sub", "drop.tmp")).replace(b"\r\n", b"\n"),
+                         b"drop base\n")
+
+    def test_dotgit_file_from_worktree_is_skipped(self):
+        self.make_sample()
+        write(os.path.join(self.base, ".git"), "gitdir: ../base/.git/worktrees/base\n")
+        write(os.path.join(self.mod, ".git"), "gitdir: ../base/.git/worktrees/mod\n")
+        patch = privatediff.make_diff(self.base, self.mod)
+        self.assertNotIn("@file .git", patch)
+        self.assertNotIn("worktrees/mod", patch)
+
     def test_check_is_dry_run(self):
         self.make_sample()
         patch = privatediff.make_diff(self.base, self.mod)

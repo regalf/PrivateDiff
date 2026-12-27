@@ -25,6 +25,7 @@ import sys
 HEADER = "PRIVATEDIFF/1 sha256"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 SKIP_DIRS = {".git", ".svn", "__pycache__"}
+PDIFFIGNORE = ".pdiffignore"
 
 
 class PatchError(Exception):
@@ -79,32 +80,117 @@ def _is_excluded(rel, excludes):
     return False
 
 
-def collect_files(root, excludes=()):
+def _load_pdiffignore_lines(dirpath):
+    path = os.path.join(dirpath, PDIFFIGNORE)
+    if not os.path.isfile(path):
+        return []
+    lines = []
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        for raw in f.read().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            lines.append(line)
+    return lines
+
+
+def _parse_ignore_pattern(line):
+    # -> (negated, dir_only, anchored, pattern)
+    negated = line.startswith("!")
+    if negated:
+        line = line[1:]
+    dir_only = line.endswith("/")
+    if dir_only:
+        line = line[:-1]
+    anchored = "/" in line
+    if line.startswith("/"):
+        line = line[1:]
+        anchored = True
+    return (negated, dir_only, anchored, line)
+
+
+def _ignore_candidate_matches(pattern, anchored, cand):
+    if anchored:
+        return fnmatch.fnmatch(cand, pattern)
+    return fnmatch.fnmatch(cand.rsplit("/", 1)[-1], pattern)
+
+
+def _pattern_matches(base_rel, parsed, rel, is_dir):
+    negated, dir_only, anchored, pattern = parsed
+    if base_rel:
+        if rel == base_rel:
+            sub = ""
+        elif rel.startswith(base_rel + "/"):
+            sub = rel[len(base_rel) + 1:]
+        else:
+            return False
+    else:
+        sub = rel
+    if not sub:
+        return False
+    parts = sub.split("/")
+    # Ancestor directories of the candidate always count as directories.
+    for i in range(1, len(parts)):
+        if _ignore_candidate_matches(pattern, anchored, "/".join(parts[:i])):
+            return True
+    if dir_only and not is_dir:
+        return False
+    return _ignore_candidate_matches(pattern, anchored, sub)
+
+
+def _is_ignored(rel, is_dir, stack):
+    ignored = False
+    for base_rel, patterns in stack:
+        for parsed in patterns:
+            if _pattern_matches(base_rel, parsed, rel, is_dir):
+                ignored = not parsed[0]
+    return ignored
+
+
+def collect_files(root, excludes=(), root_ignore_lines=()):
     out = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        kept = []
-        for d in dirnames:
-            if d in SKIP_DIRS:
+    initial = []
+    if root_ignore_lines:
+        initial.append(("", [_parse_ignore_pattern(ln) for ln in root_ignore_lines]))
+
+    def walk(dir_full, rel_dir, stack):
+        lines = _load_pdiffignore_lines(dir_full)
+        if lines:
+            stack = stack + [(rel_dir, [_parse_ignore_pattern(ln) for ln in lines])]
+        try:
+            entries = sorted(os.scandir(dir_full), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in SKIP_DIRS or entry.name == PDIFFIGNORE:
                 continue
-            rel_dir = os.path.relpath(os.path.join(dirpath, d), root).replace(os.sep, "/")
-            if _is_excluded(rel_dir, excludes):
+            rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
                 continue
-            kept.append(d)
-        dirnames[:] = kept
-        for fn in filenames:
-            full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, root).replace(os.sep, "/")
             if _is_excluded(rel, excludes):
                 continue
-            out[rel] = full
+            if _is_ignored(rel, is_dir, stack):
+                continue
+            if is_dir:
+                walk(entry.path, rel, stack)
+            else:
+                out[rel] = entry.path
+
+    walk(root, "", initial)
     return out
 
 
 # ---------------------------------------------------------------- diff
 
 def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=()):
-    base_files = collect_files(base_dir, excludes)
-    mod_files = collect_files(mod_dir, excludes)
+    # Root .pdiffignore rules from either tree apply to both sides, so a
+    # file ignored only on one side does not show up as added/deleted.
+    root_ignore = (_load_pdiffignore_lines(base_dir)
+                   + _load_pdiffignore_lines(mod_dir))
+    base_files = collect_files(base_dir, excludes, root_ignore)
+    mod_files = collect_files(mod_dir, excludes, root_ignore)
     out = [HEADER]
     all_paths = sorted(set(base_files) | set(mod_files))
     for rel in all_paths:

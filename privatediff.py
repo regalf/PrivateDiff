@@ -497,15 +497,33 @@ def find_candidates(lines, hunk, use_canonical):
     return cands
 
 
-def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0):
+def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0,
+                streaming=False):
     entries = parse_patch(patch_text)
     total = len(entries)
     if progress is not None:
         progress(f"{'checking' if dry_run else 'applying'} patch: {total} file(s) -> {target_dir}")
     workers = _default_jobs(jobs)
     paths = [path for _kind, path, _payload in entries]
-    if len(set(paths)) != len(paths):
+    unique_paths = len(set(paths)) == len(paths)
+    if not unique_paths:
         workers = 1  # duplicate paths: keep sequential entry order semantics
+    # Streaming mode: write each file as soon as its entry validates,
+    # instead of waiting for the whole patch. Faster on large patches,
+    # but NOT atomic: if a later entry fails, earlier files stay written.
+    use_streaming = bool(streaming) and not dry_run and unique_paths
+    if progress is not None and streaming and not dry_run and not unique_paths:
+        progress("streaming disabled: duplicate paths in patch (atomic mode)")
+    if progress is not None and use_streaming:
+        progress("streaming mode: writing each file as it validates (non-atomic on later failure)")
+
+    def write_one(full, data):
+        if data is None:
+            os.remove(full)
+        else:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(data)
 
     def compute_one(item):
         kind, path, payload = item
@@ -571,7 +589,10 @@ def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0):
             if progress is not None and idx % step == 0:
                 progress(f"  {idx}/{total}: {item[1]}")
             full, data, line = compute_one(item)
-            results[full] = data
+            if use_streaming:
+                write_one(full, data)
+            else:
+                results[full] = data
             report[idx] = line
     else:
         with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -580,22 +601,21 @@ def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0):
             for fut in as_completed(futures):
                 idx = futures[fut]
                 full, data, line = fut.result()
-                results[full] = data
+                if use_streaming:
+                    write_one(full, data)
+                else:
+                    results[full] = data
                 report[idx] = line
                 done_count += 1
                 if progress is not None and done_count % step == 0:
                     progress(f"  {done_count}/{total}: {entries[idx][1]}")
-    # Phase 2: write.
-    if not dry_run:
+    # Phase 2: write (skipped in streaming mode: files were written as
+    # each entry validated).
+    if not dry_run and not use_streaming:
         if progress is not None:
             progress(f"validation OK; writing {len(results)} file(s)...")
         for full, data in results.items():
-            if data is None:
-                os.remove(full)
-            else:
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                with open(full, "wb") as f:
-                    f.write(data)
+            write_one(full, data)
     return report
 
 
@@ -627,6 +647,9 @@ def main(argv=None):
                        help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
         p.add_argument("-j", "--jobs", type=int, default=0,
                        help="worker threads for applying files (0=auto, or PRIVATEDIFF_JOBS)")
+        p.add_argument("--streaming", action="store_true",
+                       help="apply only: write each file as soon as it validates "
+                            "(faster, but non-atomic if a later file fails)")
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
@@ -653,7 +676,8 @@ def main(argv=None):
     progress_ac = None if quiet_ac else (lambda m: print(m, file=sys.stderr, flush=True))
     try:
         report = apply_patch(text, args.target, dry_run=dry,
-                             progress=progress_ac, jobs=getattr(args, "jobs", 0))
+                             progress=progress_ac, jobs=getattr(args, "jobs", 0),
+                             streaming=getattr(args, "streaming", False))
     except PatchError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

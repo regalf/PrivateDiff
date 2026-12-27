@@ -244,6 +244,42 @@ class PrivateDiffTests(unittest.TestCase):
         self.assertTrue(any("applying patch" in m for m in messages), messages)
         self.assertTrue(any("writing" in m for m in messages), messages)
 
+    def test_streaming_apply_matches_sequential(self):
+        self.make_sample()
+        patch = privatediff.make_diff(self.base, self.mod)
+        t1 = os.path.join(self.tmp, "tseq")
+        t2 = os.path.join(self.tmp, "tstr")
+        shutil.copytree(self.base, t1)
+        shutil.copytree(self.base, t2)
+        r1 = privatediff.apply_patch(patch, t1, jobs=1)
+        r2 = privatediff.apply_patch(patch, t2, jobs=4, streaming=True)
+        self.assertEqual(r1, r2)
+        self.assertEqual(read_bytes(os.path.join(t1, "code.cpp")),
+                         read_bytes(os.path.join(t2, "code.cpp")))
+
+    def test_streaming_writes_before_later_failure(self):
+        write(os.path.join(self.base, "a_good.txt"), "good\n")
+        write(os.path.join(self.base, "z_bad.txt"), "bad\n")
+        write(os.path.join(self.mod, "a_good.txt"), "good changed\n")
+        write(os.path.join(self.mod, "z_bad.txt"), "bad changed\n")
+        patch = privatediff.make_diff(self.base, self.mod)
+        # streaming (jobs=1 for deterministic order): first file written, then failure
+        t1 = os.path.join(self.tmp, "tstrfail")
+        shutil.copytree(self.base, t1)
+        write(os.path.join(t1, "z_bad.txt"), "tampered\n")
+        with self.assertRaises(privatediff.PatchError):
+            privatediff.apply_patch(patch, t1, jobs=1, streaming=True)
+        self.assertEqual(read_bytes(os.path.join(t1, "a_good.txt")).replace(b"\r\n", b"\n"),
+                         b"good changed\n")
+        # atomic (default): nothing written on failure
+        t2 = os.path.join(self.tmp, "tatomicfail")
+        shutil.copytree(self.base, t2)
+        write(os.path.join(t2, "z_bad.txt"), "tampered\n")
+        with self.assertRaises(privatediff.PatchError):
+            privatediff.apply_patch(patch, t2, jobs=1)
+        self.assertEqual(read_bytes(os.path.join(t2, "a_good.txt")).replace(b"\r\n", b"\n"),
+                         b"good\n")
+
     def test_check_is_dry_run(self):
         self.make_sample()
         patch = privatediff.make_diff(self.base, self.mod)

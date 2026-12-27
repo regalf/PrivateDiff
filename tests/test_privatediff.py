@@ -193,6 +193,16 @@ class PrivateDiffTests(unittest.TestCase):
         self.assertNotIn("@file .git", patch)
         self.assertNotIn("worktrees/mod", patch)
 
+    def test_progress_callback_reports_phases(self):
+        self.make_sample()
+        messages = []
+        patch = privatediff.make_diff(self.base, self.mod,
+                                      progress=messages.append)
+        self.assertTrue(any("collecting base" in m for m in messages), messages)
+        self.assertTrue(any("diffing" in m for m in messages), messages)
+        self.assertTrue(any("diff complete" in m for m in messages), messages)
+        self.assertIn("OUR_ADDED_LINE", patch)
+
     def test_check_is_dry_run(self):
         self.make_sample()
         patch = privatediff.make_diff(self.base, self.mod)

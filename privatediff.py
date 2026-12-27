@@ -147,8 +147,9 @@ def _is_ignored(rel, is_dir, stack):
     return ignored
 
 
-def collect_files(root, excludes=(), root_ignore_lines=()):
+def collect_files(root, excludes=(), root_ignore_lines=(), progress=None):
     out = {}
+    scanned = [0]
     initial = []
     if root_ignore_lines:
         initial.append(("", [_parse_ignore_pattern(ln) for ln in root_ignore_lines]))
@@ -162,6 +163,10 @@ def collect_files(root, excludes=(), root_ignore_lines=()):
         except OSError:
             return
         for entry in entries:
+            scanned[0] += 1
+            if progress is not None and scanned[0] % 5000 == 0:
+                rel_now = entry.name if not rel_dir else rel_dir + "/" + entry.name
+                progress(f"  scanning {rel_now} ({scanned[0]} entries)")
             if entry.name in SKIP_DIRS or entry.name == PDIFFIGNORE:
                 continue
             rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
@@ -184,16 +189,25 @@ def collect_files(root, excludes=(), root_ignore_lines=()):
 
 # ---------------------------------------------------------------- diff
 
-def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=()):
+def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=(), progress=None):
     # Root .pdiffignore rules from either tree apply to both sides, so a
     # file ignored only on one side does not show up as added/deleted.
     root_ignore = (_load_pdiffignore_lines(base_dir)
                    + _load_pdiffignore_lines(mod_dir))
-    base_files = collect_files(base_dir, excludes, root_ignore)
-    mod_files = collect_files(mod_dir, excludes, root_ignore)
+    if progress is not None:
+        progress(f"collecting base files: {base_dir}")
+    base_files = collect_files(base_dir, excludes, root_ignore, progress)
+    if progress is not None:
+        progress(f"base: {len(base_files)} files; collecting modified files: {mod_dir}")
+    mod_files = collect_files(mod_dir, excludes, root_ignore, progress)
     out = [HEADER]
     all_paths = sorted(set(base_files) | set(mod_files))
-    for rel in all_paths:
+    if progress is not None:
+        progress(f"modified: {len(mod_files)} files; diffing {len(all_paths)} paths...")
+    step = max(1, len(all_paths) // 20) if all_paths else 1
+    for idx, rel in enumerate(all_paths):
+        if progress is not None and idx % step == 0:
+            progress(f"  diff {idx}/{len(all_paths)}: {rel}")
         bp = base_files.get(rel)
         mp = mod_files.get(rel)
         if bp and not mp:
@@ -251,6 +265,8 @@ def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=()):
                 if not ln.endswith(b"\n"):
                     out.append("\\ No newline at end of file")
     out.append("@end")
+    if progress is not None:
+        progress(f"diff complete: {len(all_paths)} paths")
     return "\n".join(out) + "\n"
 
 
@@ -485,6 +501,8 @@ def main(argv=None):
                         "removed/anchor line (base64 hint= field); off by default")
     d.add_argument("--exclude", action="append", default=[],
                    help="path pattern to skip in both trees (repeatable)")
+    d.add_argument("--progress", action="store_true",
+                   help="print progress to stderr (or set PRIVATEDIFF_PROGRESS=1)")
     for name in ("apply", "check"):
         p = sub.add_parser(name, help=f"{name} a .pdiff to a tree")
         p.add_argument("patch")
@@ -492,8 +510,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
+        progress = None
+        if args.progress or os.environ.get("PRIVATEDIFF_PROGRESS"):
+            progress = lambda m: print(m, file=sys.stderr, flush=True)
         text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars,
-                         excludes=args.exclude)
+                         excludes=args.exclude, progress=progress)
         if args.output:
             with open(args.output, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 f.write(text)

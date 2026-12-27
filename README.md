@@ -88,6 +88,12 @@ python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --prefix-c
 # tools/make_patches.py accepts the same flags.
 python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --quiet
 
+# scanning and per-file diffing (and patch application) run on a thread
+# pool; tune it with -j/--jobs (0 = auto, up to 8; or PRIVATEDIFF_JOBS).
+# Output is identical regardless of the worker count.
+python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff -j 4
+python privatediff.py apply changes.pdiff <target_dir> -j 4
+
 # verify without writing anything
 python privatediff.py check changes.pdiff <target_dir>
 

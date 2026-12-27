@@ -203,6 +203,47 @@ class PrivateDiffTests(unittest.TestCase):
         self.assertTrue(any("diff complete" in m for m in messages), messages)
         self.assertIn("OUR_ADDED_LINE", patch)
 
+    def test_parallel_diff_matches_sequential(self):
+        self.make_sample()
+        for i in range(30):
+            write(os.path.join(self.base, f"f{i}.txt"), f"alpha{i}\nbeta\n")
+            write(os.path.join(self.mod, f"f{i}.txt"), f"alpha{i}\nchanged\n")
+        seq = privatediff.make_diff(self.base, self.mod, jobs=1)
+        par = privatediff.make_diff(self.base, self.mod, jobs=4)
+        self.assertEqual(seq, par)
+        # collect_files agrees too
+        a = privatediff.collect_files(self.base, jobs=1)
+        b = privatediff.collect_files(self.base, jobs=4)
+        self.assertEqual({k for k in a}, {k for k in b})
+
+    def test_parallel_apply_matches_sequential(self):
+        self.make_sample()
+        for i in range(20):
+            write(os.path.join(self.base, f"g{i}.txt"), f"one{i}\ntwo\n")
+            write(os.path.join(self.mod, f"g{i}.txt"), f"one{i}\nthree\n")
+        patch = privatediff.make_diff(self.base, self.mod)
+        t1 = os.path.join(self.tmp, "tseq")
+        t2 = os.path.join(self.tmp, "tpar")
+        shutil.copytree(self.base, t1)
+        shutil.copytree(self.base, t2)
+        r1 = privatediff.apply_patch(patch, t1, jobs=1)
+        r2 = privatediff.apply_patch(patch, t2, jobs=4)
+        self.assertEqual(r1, r2)
+        for rel in ("code.cpp", "g0.txt", "g19.txt"):
+            self.assertEqual(read_bytes(os.path.join(t1, rel)),
+                             read_bytes(os.path.join(t2, rel)))
+            self.assertEqual(read_bytes(os.path.join(t1, rel)),
+                             read_bytes(os.path.join(self.mod, rel)))
+
+    def test_apply_progress_callback(self):
+        self.make_sample()
+        patch = privatediff.make_diff(self.base, self.mod)
+        shutil.copytree(self.base, self.target, dirs_exist_ok=True)
+        messages = []
+        privatediff.apply_patch(patch, self.target, progress=messages.append)
+        self.assertTrue(any("applying patch" in m for m in messages), messages)
+        self.assertTrue(any("writing" in m for m in messages), messages)
+
     def test_check_is_dry_run(self):
         self.make_sample()
         patch = privatediff.make_diff(self.base, self.mod)

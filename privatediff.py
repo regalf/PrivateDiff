@@ -21,6 +21,7 @@ import fnmatch
 import hashlib
 import os
 import sys
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 
 HEADER = "PRIVATEDIFF/1 sha256"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -147,12 +148,72 @@ def _is_ignored(rel, is_dir, stack):
     return ignored
 
 
-def collect_files(root, excludes=(), root_ignore_lines=(), progress=None):
+def _default_jobs(jobs):
+    if jobs and jobs > 0:
+        return int(jobs)
+    env = os.environ.get("PRIVATEDIFF_JOBS")
+    if env:
+        try:
+            v = int(env)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return max(1, min(8, os.cpu_count() or 4))
+
+
+def collect_files(root, excludes=(), root_ignore_lines=(), progress=None, jobs=0):
     out = {}
     scanned = [0]
     initial = []
     if root_ignore_lines:
         initial.append(("", [_parse_ignore_pattern(ln) for ln in root_ignore_lines]))
+    workers = _default_jobs(jobs)
+    if workers > 1:
+        def scan_one(dir_full, rel_dir, stack):
+            lines = _load_pdiffignore_lines(dir_full)
+            if lines:
+                stack = stack + [(rel_dir, [_parse_ignore_pattern(ln) for ln in lines])]
+            subdirs = []
+            files = []
+            try:
+                entries = sorted(os.scandir(dir_full), key=lambda e: e.name)
+            except OSError:
+                return subdirs, files
+            for entry in entries:
+                if entry.name in SKIP_DIRS or entry.name == PDIFFIGNORE:
+                    continue
+                rel = entry.name if not rel_dir else rel_dir + "/" + entry.name
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                if _is_excluded(rel, excludes):
+                    continue
+                if _is_ignored(rel, is_dir, stack):
+                    continue
+                if is_dir:
+                    subdirs.append((entry.path, rel, stack))
+                else:
+                    files.append((rel, entry.path))
+            return subdirs, files
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(scan_one, root, "", initial): None}
+            reported = 0
+            while futures:
+                done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    del futures[fut]
+                    subdirs, files = fut.result()
+                    for rel, full in files:
+                        out[rel] = full
+                    for sd in subdirs:
+                        futures[ex.submit(scan_one, *sd)] = None
+                    if progress is not None and len(out) - reported >= 5000:
+                        progress(f"  scanning... ({len(out)} files collected)")
+                        reported = len(out)
+        return out
 
     def walk(dir_full, rel_dir, stack):
         lines = _load_pdiffignore_lines(dir_full)
@@ -189,52 +250,51 @@ def collect_files(root, excludes=(), root_ignore_lines=(), progress=None):
 
 # ---------------------------------------------------------------- diff
 
-def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=(), progress=None):
+def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=(), progress=None, jobs=0):
     # Root .pdiffignore rules from either tree apply to both sides, so a
     # file ignored only on one side does not show up as added/deleted.
     root_ignore = (_load_pdiffignore_lines(base_dir)
                    + _load_pdiffignore_lines(mod_dir))
     if progress is not None:
         progress(f"collecting base files: {base_dir}")
-    base_files = collect_files(base_dir, excludes, root_ignore, progress)
+    base_files = collect_files(base_dir, excludes, root_ignore, progress, jobs)
     if progress is not None:
         progress(f"base: {len(base_files)} files; collecting modified files: {mod_dir}")
-    mod_files = collect_files(mod_dir, excludes, root_ignore, progress)
+    mod_files = collect_files(mod_dir, excludes, root_ignore, progress, jobs)
     out = [HEADER]
     all_paths = sorted(set(base_files) | set(mod_files))
     if progress is not None:
         progress(f"modified: {len(mod_files)} files; diffing {len(all_paths)} paths...")
-    step = max(1, len(all_paths) // 20) if all_paths else 1
-    for idx, rel in enumerate(all_paths):
-        if progress is not None and idx % step == 0:
-            progress(f"  diff {idx}/{len(all_paths)}: {rel}")
+
+    def process_one(rel):
+        lines = []
         bp = base_files.get(rel)
         mp = mod_files.get(rel)
         if bp and not mp:
             data = read_bytes(bp)
-            out.append(f"@deletefile {rel} sha256={sha256_hex(data)}")
-            continue
+            lines.append(f"@deletefile {rel} sha256={sha256_hex(data)}")
+            return lines
         if mp and not bp:
             data = read_bytes(mp)
             if is_binary(data):
-                out.append(f"@binary-new {rel} sha256={sha256_hex(data)}")
-                continue
-            out.append(f"@newfile {rel} lines={len(data.splitlines(True))}")
+                lines.append(f"@binary-new {rel} sha256={sha256_hex(data)}")
+                return lines
+            lines.append(f"@newfile {rel} lines={len(data.splitlines(True))}")
             for ln in data.splitlines(True):
-                out.append("+" + ln.decode("utf-8", "surrogateescape").rstrip("\n"))
+                lines.append("+" + ln.decode("utf-8", "surrogateescape").rstrip("\n"))
                 if not ln.endswith(b"\n"):
-                    out.append("\\ No newline at end of file")
-            continue
+                    lines.append("\\ No newline at end of file")
+            return lines
         a_data = read_bytes(bp)
         b_data = read_bytes(mp)
         if a_data == b_data:
-            continue
+            return lines
         if is_binary(a_data) or is_binary(b_data):
-            out.append(f"@binary {rel} old_sha256={sha256_hex(a_data)} new_sha256={sha256_hex(b_data)}")
-            continue
+            lines.append(f"@binary {rel} old_sha256={sha256_hex(a_data)} new_sha256={sha256_hex(b_data)}")
+            return lines
         a = a_data.splitlines(True)
         b = b_data.splitlines(True)
-        out.append(f"@file {rel}")
+        lines.append(f"@file {rel}")
         sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
             if tag == "equal":
@@ -259,11 +319,33 @@ def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=(), progress=None):
                     hint_src = b""
                 if hint_src:
                     hunk_line += " hint=" + base64.b64encode(hint_src).decode("ascii")
-            out.append(hunk_line)
+            lines.append(hunk_line)
             for ln in added:
-                out.append("+" + ln.decode("utf-8", "surrogateescape").rstrip("\n"))
+                lines.append("+" + ln.decode("utf-8", "surrogateescape").rstrip("\n"))
                 if not ln.endswith(b"\n"):
-                    out.append("\\ No newline at end of file")
+                    lines.append("\\ No newline at end of file")
+        return lines
+
+    workers = _default_jobs(jobs)
+    step = max(1, len(all_paths) // 20) if all_paths else 1
+    if workers <= 1:
+        for idx, rel in enumerate(all_paths):
+            if progress is not None and idx % step == 0:
+                progress(f"  diff {idx}/{len(all_paths)}: {rel}")
+            out.extend(process_one(rel))
+    else:
+        results = {}
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(process_one, rel): rel for rel in all_paths}
+            done_count = 0
+            for fut in as_completed(futures):
+                rel = futures[fut]
+                results[rel] = fut.result()
+                done_count += 1
+                if progress is not None and done_count % step == 0:
+                    progress(f"  diff {done_count}/{len(all_paths)}: {rel}")
+        for rel in all_paths:
+            out.extend(results[rel])
     out.append("@end")
     if progress is not None:
         progress(f"diff complete: {len(all_paths)} paths")
@@ -415,12 +497,18 @@ def find_candidates(lines, hunk, use_canonical):
     return cands
 
 
-def apply_patch(patch_text, target_dir, dry_run=False):
+def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0):
     entries = parse_patch(patch_text)
-    # Phase 1: compute and validate everything in memory.
-    results = {}  # abspath -> bytes or None(delete)
-    report = []
-    for kind, path, payload in entries:
+    total = len(entries)
+    if progress is not None:
+        progress(f"{'checking' if dry_run else 'applying'} patch: {total} file(s) -> {target_dir}")
+    workers = _default_jobs(jobs)
+    paths = [path for _kind, path, _payload in entries]
+    if len(set(paths)) != len(paths):
+        workers = 1  # duplicate paths: keep sequential entry order semantics
+
+    def compute_one(item):
+        kind, path, payload = item
         if kind == "binary":
             raise PatchError(f"unsupported binary change in patch: {path}")
         full = os.path.join(target_dir, *path.split("/"))
@@ -430,55 +518,77 @@ def apply_patch(patch_text, target_dir, dry_run=False):
             data = read_bytes(full)
             if sha256_hex(data) != payload:
                 raise PatchError(f"{path}: deletefile hash mismatch")
-            results[full] = None
-            report.append(f"delete {path}")
-        elif kind == "newfile":
+            return full, None, f"delete {path}"
+        if kind == "newfile":
             if os.path.exists(full):
                 raise PatchError(f"{path}: newfile target already exists")
-            results[full] = b"".join(payload)
-            report.append(f"new {path} ({len(payload)} lines)")
-        else:
-            if not os.path.isfile(full):
-                raise PatchError(f"{path}: file not found")
-            lines = read_lines(full)
-            hunks = sorted(payload, key=lambda h: h.at, reverse=True)
-            relocated = 0
-            canonical_used = 0
-            for h in hunks:
-                idx = None
-                used_canonical = False
-                if match_at(lines, h.at, h, False):
-                    idx = h.at
-                elif match_at(lines, h.at, h, True):
-                    idx = h.at
-                    used_canonical = True
-                else:
-                    cands = find_candidates(lines, h, False)
-                    if len(cands) != 1:
-                        cands_c = find_candidates(lines, h, True)
-                        if len(cands_c) == 1:
-                            cands = cands_c
-                            used_canonical = True
-                    if len(cands) != 1:
-                        raise PatchError(
-                            f"{path}: hunk at={h.at} del={h.delete} cannot be located "
-                            f"uniquely (candidates={cands}); base tree differs from patch origin"
-                        )
-                    idx = cands[0]
-                    relocated += 1
-                if used_canonical:
-                    canonical_used += 1
-                lines[idx:idx + h.delete] = h.added
-            results[full] = b"".join(lines)
-            extra = []
-            if relocated:
-                extra.append(f"{relocated} relocated")
-            if canonical_used:
-                extra.append(f"{canonical_used} canonical")
-            report.append(f"patch {path}: {len(hunks)} hunk(s)"
-                          + (f", {', '.join(extra)}" if extra else ""))
+            return full, b"".join(payload), f"new {path} ({len(payload)} lines)"
+        if not os.path.isfile(full):
+            raise PatchError(f"{path}: file not found")
+        lines = read_lines(full)
+        hunks = sorted(payload, key=lambda h: h.at, reverse=True)
+        relocated = 0
+        canonical_used = 0
+        for h in hunks:
+            idx = None
+            used_canonical = False
+            if match_at(lines, h.at, h, False):
+                idx = h.at
+            elif match_at(lines, h.at, h, True):
+                idx = h.at
+                used_canonical = True
+            else:
+                cands = find_candidates(lines, h, False)
+                if len(cands) != 1:
+                    cands_c = find_candidates(lines, h, True)
+                    if len(cands_c) == 1:
+                        cands = cands_c
+                        used_canonical = True
+                if len(cands) != 1:
+                    raise PatchError(
+                        f"{path}: hunk at={h.at} del={h.delete} cannot be located "
+                        f"uniquely (candidates={cands}); base tree differs from patch origin"
+                    )
+                idx = cands[0]
+                relocated += 1
+            if used_canonical:
+                canonical_used += 1
+            lines[idx:idx + h.delete] = h.added
+        extra = []
+        if relocated:
+            extra.append(f"{relocated} relocated")
+        if canonical_used:
+            extra.append(f"{canonical_used} canonical")
+        report_line = f"patch {path}: {len(hunks)} hunk(s)" + (f", {', '.join(extra)}" if extra else "")
+        return full, b"".join(lines), report_line
+
+    # Phase 1: compute and validate everything in memory (parallel per file).
+    results = {}  # abspath -> bytes or None(delete)
+    report = [None] * total
+    step = max(1, total // 20) if total else 1
+    if workers <= 1:
+        for idx, item in enumerate(entries):
+            if progress is not None and idx % step == 0:
+                progress(f"  {idx}/{total}: {item[1]}")
+            full, data, line = compute_one(item)
+            results[full] = data
+            report[idx] = line
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(compute_one, item): idx for idx, item in enumerate(entries)}
+            done_count = 0
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                full, data, line = fut.result()
+                results[full] = data
+                report[idx] = line
+                done_count += 1
+                if progress is not None and done_count % step == 0:
+                    progress(f"  {done_count}/{total}: {entries[idx][1]}")
     # Phase 2: write.
     if not dry_run:
+        if progress is not None:
+            progress(f"validation OK; writing {len(results)} file(s)...")
         for full, data in results.items():
             if data is None:
                 os.remove(full)
@@ -505,10 +615,18 @@ def main(argv=None):
                    help="show progress (default; kept for compatibility)")
     d.add_argument("-q", "--quiet", action="store_true",
                    help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
+    d.add_argument("-j", "--jobs", type=int, default=0,
+                   help="worker threads for scanning/diffing (0=auto, or PRIVATEDIFF_JOBS)")
     for name in ("apply", "check"):
         p = sub.add_parser(name, help=f"{name} a .pdiff to a tree")
         p.add_argument("patch")
         p.add_argument("target")
+        p.add_argument("--progress", action="store_true",
+                       help="show progress (default; kept for compatibility)")
+        p.add_argument("-q", "--quiet", action="store_true",
+                       help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
+        p.add_argument("-j", "--jobs", type=int, default=0,
+                       help="worker threads for applying files (0=auto, or PRIVATEDIFF_JOBS)")
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
@@ -517,7 +635,7 @@ def main(argv=None):
             quiet = False
         progress = None if quiet else (lambda m: print(m, file=sys.stderr, flush=True))
         text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars,
-                         excludes=args.exclude, progress=progress)
+                         excludes=args.exclude, progress=progress, jobs=args.jobs)
         if args.output:
             with open(args.output, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 f.write(text)
@@ -529,8 +647,13 @@ def main(argv=None):
     with open(args.patch, "r", encoding="utf-8", errors="surrogateescape") as f:
         text = f.read()
     dry = args.cmd == "check"
+    quiet_ac = getattr(args, "quiet", False) or os.environ.get("PRIVATEDIFF_PROGRESS") == "0"
+    if getattr(args, "progress", False):
+        quiet_ac = False
+    progress_ac = None if quiet_ac else (lambda m: print(m, file=sys.stderr, flush=True))
     try:
-        report = apply_patch(text, args.target, dry_run=dry)
+        report = apply_patch(text, args.target, dry_run=dry,
+                             progress=progress_ac, jobs=getattr(args, "jobs", 0))
     except PatchError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -24,7 +24,7 @@ import privatediff
 
 def make_patches(base, modified, out_pdiff, prefix_chars=0,
                  git_repo=None, local_patch=None, excludes=(),
-                 progress=None, quiet=False):
+                 progress=None, quiet=False, jobs=0):
     """Create the shareable .pdiff and, optionally, the local git diff.
 
     Progress is printed to stderr by default; pass quiet=True (or set
@@ -35,7 +35,7 @@ def make_patches(base, modified, out_pdiff, prefix_chars=0,
         enabled = False
     cb = (lambda m: print(m, file=sys.stderr, flush=True)) if enabled else None
     text = privatediff.make_diff(base, modified, prefix_chars=prefix_chars,
-                                 excludes=excludes, progress=cb)
+                                 excludes=excludes, progress=cb, jobs=jobs)
     with open(out_pdiff, "w", encoding="utf-8", errors="surrogateescape",
               newline="\n") as f:
         f.write(text)
@@ -75,6 +75,8 @@ def main(argv=None):
                     help="show progress (default; kept for compatibility)")
     ap.add_argument("-q", "--quiet", action="store_true",
                     help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
+    ap.add_argument("-j", "--jobs", type=int, default=0,
+                    help="worker threads for scanning/diffing (0=auto, or PRIVATEDIFF_JOBS)")
     args = ap.parse_args(argv)
 
     result = make_patches(
@@ -82,7 +84,8 @@ def main(argv=None):
         prefix_chars=args.prefix_chars,
         git_repo=args.git_repo, local_patch=args.local_patch,
         excludes=args.exclude,
-        progress=True if args.progress else None, quiet=args.quiet)
+        progress=True if args.progress else None, quiet=args.quiet,
+        jobs=args.jobs)
     print(f"pdiff: {result['pdiff']}")
     print(f"pdiff sha256: {result['pdiff_sha256']}")
     if result["local_patch"]:

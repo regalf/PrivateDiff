@@ -83,9 +83,10 @@ python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff
 # optional: readable preview of the first N characters of the touched line per hunk
 python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --prefix-chars 8
 
-# optional: show progress while scanning/diffing large trees (stderr;
-# or set PRIVATEDIFF_PROGRESS=1 — tools/make_patches.py accepts it too)
-python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --progress
+# progress is printed to stderr by default while scanning/diffing large
+# trees; silence it with --quiet (or PRIVATEDIFF_PROGRESS=0).
+# tools/make_patches.py accepts the same flags.
+python privatediff.py diff <base_dir> <modified_dir> -o changes.pdiff --quiet
 
 # verify without writing anything
 python privatediff.py check changes.pdiff <target_dir>

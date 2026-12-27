@@ -23,11 +23,17 @@ import privatediff
 
 
 def make_patches(base, modified, out_pdiff, prefix_chars=0,
-                 git_repo=None, local_patch=None, excludes=(), progress=False):
-    """Create the shareable .pdiff and, optionally, the local git diff."""
-    cb = None
-    if progress or os.environ.get("PRIVATEDIFF_PROGRESS"):
-        cb = lambda m: print(m, file=sys.stderr, flush=True)
+                 git_repo=None, local_patch=None, excludes=(),
+                 progress=None, quiet=False):
+    """Create the shareable .pdiff and, optionally, the local git diff.
+
+    Progress is printed to stderr by default; pass quiet=True (or set
+    PRIVATEDIFF_PROGRESS=0) to silence it. progress=False also silences.
+    """
+    enabled = True if progress is None else bool(progress)
+    if quiet or os.environ.get("PRIVATEDIFF_PROGRESS") == "0":
+        enabled = False
+    cb = (lambda m: print(m, file=sys.stderr, flush=True)) if enabled else None
     text = privatediff.make_diff(base, modified, prefix_chars=prefix_chars,
                                  excludes=excludes, progress=cb)
     with open(out_pdiff, "w", encoding="utf-8", errors="surrogateescape",
@@ -66,14 +72,17 @@ def main(argv=None):
     ap.add_argument("--exclude", action="append", default=[],
                     help="path pattern to skip in both trees (repeatable)")
     ap.add_argument("--progress", action="store_true",
-                    help="print progress to stderr (or set PRIVATEDIFF_PROGRESS=1)")
+                    help="show progress (default; kept for compatibility)")
+    ap.add_argument("-q", "--quiet", action="store_true",
+                    help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
     args = ap.parse_args(argv)
 
     result = make_patches(
         args.base, args.modified, args.out_pdiff,
         prefix_chars=args.prefix_chars,
         git_repo=args.git_repo, local_patch=args.local_patch,
-        excludes=args.exclude, progress=args.progress)
+        excludes=args.exclude,
+        progress=True if args.progress else None, quiet=args.quiet)
     print(f"pdiff: {result['pdiff']}")
     print(f"pdiff sha256: {result['pdiff_sha256']}")
     if result["local_patch"]:

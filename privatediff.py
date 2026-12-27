@@ -502,7 +502,9 @@ def main(argv=None):
     d.add_argument("--exclude", action="append", default=[],
                    help="path pattern to skip in both trees (repeatable)")
     d.add_argument("--progress", action="store_true",
-                   help="print progress to stderr (or set PRIVATEDIFF_PROGRESS=1)")
+                   help="show progress (default; kept for compatibility)")
+    d.add_argument("-q", "--quiet", action="store_true",
+                   help="suppress progress output (also: PRIVATEDIFF_PROGRESS=0)")
     for name in ("apply", "check"):
         p = sub.add_parser(name, help=f"{name} a .pdiff to a tree")
         p.add_argument("patch")
@@ -510,9 +512,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "diff":
-        progress = None
-        if args.progress or os.environ.get("PRIVATEDIFF_PROGRESS"):
-            progress = lambda m: print(m, file=sys.stderr, flush=True)
+        quiet = args.quiet or os.environ.get("PRIVATEDIFF_PROGRESS") == "0"
+        if args.progress:
+            quiet = False
+        progress = None if quiet else (lambda m: print(m, file=sys.stderr, flush=True))
         text = make_diff(args.base, args.modified, prefix_chars=args.prefix_chars,
                          excludes=args.exclude, progress=progress)
         if args.output:

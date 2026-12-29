@@ -272,7 +272,8 @@ def make_diff(base_dir, mod_dir, prefix_chars=0, excludes=(), progress=None, job
         mp = mod_files.get(rel)
         if bp and not mp:
             data = read_bytes(bp)
-            lines.append(f"@deletefile {rel} sha256={sha256_hex(data)}")
+            csha = "" if is_binary(data) else f" csha256={canonical_segment_hash(read_lines(bp))}"
+            lines.append(f"@deletefile {rel} sha256={sha256_hex(data)}{csha}")
             return lines
         if mp and not bp:
             data = read_bytes(mp)
@@ -385,7 +386,8 @@ def parse_patch(text):
             parts = line.split()
             path = parts[1]
             sha = parts[2].split("=", 1)[1]
-            files.append(("deletefile", path, sha))
+            csha = parts[3].split("=", 1)[1] if len(parts) > 3 and parts[3].startswith("csha256=") else None
+            files.append(("deletefile", path, (sha, csha)))
             i += 1
             continue
         if line.startswith("@binary"):
@@ -534,7 +536,9 @@ def apply_patch(patch_text, target_dir, dry_run=False, progress=None, jobs=0,
             if not os.path.isfile(full):
                 raise PatchError(f"{path}: file to delete not found")
             data = read_bytes(full)
-            if sha256_hex(data) != payload:
+            sha, csha = payload
+            if sha256_hex(data) != sha and not (
+                    csha and canonical_segment_hash(read_lines(full)) == csha):
                 raise PatchError(f"{path}: deletefile hash mismatch")
             return full, None, f"delete {path}"
         if kind == "newfile":
